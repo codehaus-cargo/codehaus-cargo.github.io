@@ -115,6 +115,7 @@ public class WebsiteGenerator implements Runnable
      * Number of retries to Atlassian Confluence APIs.
      */
     private static final int NUMBER_RETRIES = 3;
+
     /**
      * Shared Java 11 HTTP client with redirect support for Confluence attachment CDNs.
      */
