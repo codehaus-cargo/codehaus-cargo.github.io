@@ -19,23 +19,24 @@
  */
 package org.codehaus.cargo.website;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.io.UnsupportedEncodingException;
+import java.net.URI;
 import java.net.URL;
-import java.net.URLConnection;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -114,6 +115,63 @@ public class WebsiteGenerator implements Runnable
      * Number of retries to Atlassian Confluence APIs.
      */
     private static final int NUMBER_RETRIES = 3;
+    /**
+     * Shared Java 11 HTTP client with redirect support for Confluence attachment CDNs.
+     */
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(Duration.ofSeconds(30))
+        .build();
+
+    /**
+     * Fetches all paginated results from a Confluence v2 collection endpoint.
+     * @param initialPath Initial relative path (e.g.,
+     * {@code /wiki/api/v2/spaces/753666/pages?limit=250}).
+     * @return Combined list of all result JSON objects across all pages.
+     * @throws Exception If any API request fails.
+     */
+    private static JSONArray fetchAllResults(String initialPath) throws Exception
+    {
+        JSONArray allResults = new JSONArray();
+        String nextPath = initialPath;
+
+        while (nextPath != null)
+        {
+            HttpRequest request = HttpRequest.newBuilder(
+                URI.create("https://codehaus-cargo.atlassian.net" + nextPath))
+                    .header("Authorization", WebsiteGenerator.confluenceAuthentication)
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = HTTP_CLIENT.send(
+                request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+
+            // Only accept various HTTP 2xx responses
+            if (response.statusCode() / 100 != 2)
+            {
+                throw new IOException(
+                    "Failed GET " + nextPath + " (" + response.statusCode() + "): "
+                        + response.body());
+            }
+
+            JSONObject json = new JSONObject(response.body());
+            JSONArray results = json.getJSONArray("results");
+            for (int i = 0; i < results.length(); i++)
+            {
+                JSONObject item = results.getJSONObject(i);
+                if ("753666".equals(item.optString("spaceId")))
+                {
+                    allResults.put(item);
+                }
+            }
+
+            JSONObject links = json.optJSONObject("_links");
+            nextPath =
+                (links != null && links.has("next")) ? links.getString("next") : null;
+        }
+        return allResults;
+    }
 
     /**
      * Download the content and parse (i.e., generate the "full" HTML content)
@@ -196,30 +254,14 @@ public class WebsiteGenerator implements Runnable
         {
             tempDirectory.mkdirs();
         }
-
-        URL url =
-            new URL("https://codehaus-cargo.atlassian.net/wiki/api/v2/spaces/753666/pages?limit=250");
-        URLConnection connection = url.openConnection();
-        connection.addRequestProperty("Authorization", WebsiteGenerator.confluenceAuthentication);
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader =
-            new BufferedReader(new InputStreamReader(connection.getInputStream())))
-        {
-            for (String line = reader.readLine(); line != null; line = reader.readLine())
-            {
-                sb.append(line);
-            }
-        }
-        JSONObject response = new JSONObject(sb.toString());
-        JSONArray pages = response.getJSONArray("results");
+        JSONArray pages = fetchAllResults("/wiki/api/v2/spaces/753666/pages?limit=250");
         System.out.println("Found " + pages.length() + " pages to handle");
         for (int i = 0; i < pages.length(); i++)
         {
             WebsiteGenerator runnable = new WebsiteGenerator();
             String id = pages.getJSONObject(i).getString("id");
-            url = new URL(
+            runnable.url = new URL(
                 "https://codehaus-cargo.atlassian.net/wiki/api/v2/pages/" + id + "?body-format=view");
-            runnable.url = url;
             synchronized (downloads)
             {
                 downloads.add(runnable.url);
@@ -228,21 +270,7 @@ public class WebsiteGenerator implements Runnable
             CONTENT_DOWNLOADERS.submit(thread);
         }
 
-        url =
-            new URL("https://codehaus-cargo.atlassian.net/wiki/api/v2/spaces/753666/blogposts?limit=250");
-        connection = url.openConnection();
-        connection.addRequestProperty("Authorization", WebsiteGenerator.confluenceAuthentication);
-        sb = new StringBuilder();
-        try (BufferedReader reader =
-            new BufferedReader(new InputStreamReader(connection.getInputStream())))
-        {
-            for (String line = reader.readLine(); line != null; line = reader.readLine())
-            {
-                sb.append(line);
-            }
-        }
-        response = new JSONObject(sb.toString());
-        JSONArray blogposts = response.getJSONArray("results");
+        JSONArray blogposts = fetchAllResults("/wiki/api/v2/spaces/753666/blogposts?limit=250");
         System.out.println("Found " + blogposts.length() + " blog posts to handle");
         for (int i = 0; i < blogposts.length(); i++)
         {
@@ -250,9 +278,8 @@ public class WebsiteGenerator implements Runnable
             blogpostIdentifiers.put(id,
                 toFilename(blogposts.getJSONObject(i).getString("title")));
             WebsiteGenerator runnable = new WebsiteGenerator();
-            url = new URL(
+            runnable.url = new URL(
                 "https://codehaus-cargo.atlassian.net/wiki/api/v2/blogposts/" + id + "?body-format=view");
-            runnable.url = url;
             synchronized (downloads)
             {
                 downloads.add(runnable.url);
@@ -260,6 +287,7 @@ public class WebsiteGenerator implements Runnable
             Thread thread = new Thread(runnable);
             CONTENT_DOWNLOADERS.submit(thread);
         }
+
         blogpostIdentifiers.put("476119041", "Configuring+HTTP+2+for+Tomcat+8.5+and+above");
 
         if (DOWNLOAD_ATTACHMENTS)
@@ -519,13 +547,41 @@ public class WebsiteGenerator implements Runnable
             String value = "";
             for (int i = 0; i < WebsiteGenerator.NUMBER_RETRIES; i++)
             {
-                URLConnection connection = url.openConnection();
-                if (tryWithAuthentication)
+                try
                 {
-                    connection.addRequestProperty("Authorization", WebsiteGenerator.confluenceAuthentication);
-                }
-                try (InputStream is = connection.getInputStream())
-                {
+                    HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(url.toURI())
+                        .timeout(Duration.ofSeconds(60))
+                        .GET();
+                    if (tryWithAuthentication)
+                    {
+                        reqBuilder.header("Authorization", WebsiteGenerator.confluenceAuthentication);
+                    }
+
+                    HttpResponse<byte[]> response =
+                        HTTP_CLIENT.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray());
+                    int status = response.statusCode();
+
+                    if (status == 401)
+                    {
+                        if (tryWithAuthentication)
+                        {
+                            tryWithAuthentication = false;
+                            continue;
+                        }
+                        else
+                        {
+                            // 401 won't fix itself by retrying
+                            throw new IllegalStateException("Got error 401 after " + i + " retries");
+                        }
+                    }
+                    // Only accept various HTTP 2xx responses
+                    if (status / 100 != 2)
+                    {
+                        throw new IOException(
+                            "Server returned HTTP response code: " + status + " for URL: " + url);
+                    }
+
+                    byte[] body = response.body();
                     String filePath = url.getPath();
                     filePath = filePath.substring(filePath.lastIndexOf('/'));
                     filePath = URLDecoder.decode(filePath, "UTF-8");
@@ -539,36 +595,18 @@ public class WebsiteGenerator implements Runnable
                         file = new File(file, "attachments");
                     }
                     file = new File(file, filePath);
-                    try (FileOutputStream fos = new FileOutputStream(file))
-                    {
-                        byte[] buffer = new byte[8 * 1024];
-                        int bytesRead;
-                        while ((bytesRead = is.read(buffer)) != -1)
-                        {
-                            fos.write(buffer, 0, bytesRead);
-                            WebsiteGenerator.speed += bytesRead;
-                            WebsiteGenerator.size += bytesRead;
-                        }
-                    }
+                    Files.write(file.toPath(), body);
+                    WebsiteGenerator.speed += body.length;
+                    WebsiteGenerator.size += body.length;
+
                     if ("body-format=view".equals(url.getQuery()))
                     {
                         value = readFile(file);
                     }
+                    break;
                 }
                 catch (IOException e)
                 {
-                    if (e.getMessage().contains("HTTP response code: 401"))
-                    {
-                        if (tryWithAuthentication)
-                        {
-                            tryWithAuthentication = false;
-                        }
-                        else
-                        {
-                            // 401 won't fix itself by retrying
-                            throw new IllegalStateException("Got error 401 after " + i + " retries", e);
-                        }
-                    }
                     if (i == WebsiteGenerator.NUMBER_RETRIES - 1)
                     {
                         throw new IllegalStateException("Failed after " + i + " retries", e);
